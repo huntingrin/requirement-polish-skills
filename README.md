@@ -10,7 +10,9 @@
 
 三个单项技能仍然可以单独使用。
 
-只安装工作流技能是不够的：它要调用另外三个技能，缺任何一个都会断链。请按语言成套安装四个目录：
+在 ColaSkill 上装 `requirement-polish` 这一条就够：它打包的是本仓库的 `skills/requirement-polish-zh`，三个中文参考技能和 `LICENSE` 已经放在同一个文件夹里，装完不需要另外安装。
+
+从本仓库手动安装（不走 ColaSkill）时，只安装工作流技能是不够的：它要调用另外三个技能，缺任何一个都会断链。请按语言成套安装四个目录：
 
 - 英文：`requirement-polish`、`in-your-own-words`、`reframe`、`sharpen`
 - 中文：`requirement-polish-zh`、`in-your-own-words-zh`、`reframe-zh`、`sharpen-zh`
@@ -43,19 +45,30 @@
 ├── README.md
 ├── skills/
 │   ├── requirement-polish/SKILL.md      # 工作流技能（本仓库原创）
-│   ├── requirement-polish-zh/SKILL.md   # 工作流技能中文版（本仓库原创）
+│   ├── requirement-polish-zh/           # ColaSkill 打包上传的就是这个文件夹
+│   │   ├── SKILL.md                     # 工作流技能中文版（本仓库原创）
+│   │   ├── LICENSE                      # 与根目录 LICENSE 逐字节相同的副本
+│   │   └── references/
+│   │       ├── in-your-own-words-zh.md  # 与下方同名技能逐字节相同
+│   │       ├── reframe-zh.md
+│   │       └── sharpen-zh.md
 │   ├── in-your-own-words/SKILL.md      # 英文原文件
 │   ├── in-your-own-words-zh/SKILL.md   # 中文改编版
 │   ├── reframe/SKILL.md
 │   ├── reframe-zh/SKILL.md
 │   ├── sharpen/SKILL.md
 │   └── sharpen-zh/SKILL.md
-└── tools/verify.sh
+├── tools/verify.sh
+└── scripts/verify.sh
 ```
+
+`skills/requirement-polish-zh/SKILL.md` 用相对路径读取同目录下的 `references/`，因此这个文件夹单独拿出来就是一个完整、可安装的技能。
 
 ## 安装
 
-把同一种语言的四个技能目录一起复制到你所用工具的 skills 目录下，目录名就是 `SKILL.md` 所在的那一层。只装工作流技能无法工作，因为它依赖另外三个。
+从本仓库手动安装时，把同一种语言的四个技能目录一起复制到你所用工具的 skills 目录下，目录名就是 `SKILL.md` 所在的那一层。只装工作流技能无法工作，因为它依赖另外三个。
+
+从 ColaSkill 安装则只需要 `requirement-polish` 这一条：包内自带 `references/` 三个文件，解压后 `SKILL.md` 引用的每个文件都在包里。
 
 ### Claude Code
 
@@ -78,11 +91,15 @@
 ## 校验
 
 ```
-bash tools/verify.sh
-bash tools/verify.sh --remote
+bash scripts/verify.sh
+bash scripts/verify.sh --remote
 ```
 
+`scripts/verify.sh` 只是把参数原样转给 `tools/verify.sh`，两个入口等价；需要代理时用 `bash scripts/verify.sh --proxy <proxy-url> --log <file>`。
+
 两种模式都需要已安装并登录的 `gh`（GitHub CLI）。上游文件与远程文件都通过 `gh api` 获取，不使用本地缓存；没有 `gh` 时脚本会直接报错退出。
+
+如果访问 GitHub 需要走本机代理，用 `bash scripts/verify.sh --proxy <proxy-url>`；代理地址只出现在命令行，不写进脚本或仓库。
 
 ## 来源与许可
 
@@ -114,7 +131,9 @@ For everyday use, all you need is the workflow skill `requirement-polish` (use `
 
 The three individual skills can still be used on their own.
 
-Installing the workflow skill alone does not work: it calls the other three, so a missing one breaks the chain. Install four directories together per language:
+On ColaSkill, the single entry `requirement-polish` is enough: it packs this repository's `skills/requirement-polish-zh`, so the three Chinese reference skills and the `LICENSE` already sit in the same folder and nothing else needs installing.
+
+When installing by hand from this repository instead of ColaSkill, installing the workflow skill alone does not work: it calls the other three, so a missing one breaks the chain. Install four directories together per language:
 
 - English: `requirement-polish`, `in-your-own-words`, `reframe`, `sharpen`
 - Chinese: `requirement-polish-zh`, `in-your-own-words-zh`, `reframe-zh`, `sharpen-zh`
@@ -147,19 +166,30 @@ A requirement that is already clear can skip `reframe` — running it there only
 ├── README.md
 ├── skills/
 │   ├── requirement-polish/SKILL.md      # workflow skill (original to this repo)
-│   ├── requirement-polish-zh/SKILL.md   # workflow skill, Chinese (original to this repo)
+│   ├── requirement-polish-zh/           # the folder ColaSkill packs and uploads
+│   │   ├── SKILL.md                     # workflow skill, Chinese (original to this repo)
+│   │   ├── LICENSE                      # byte-identical copy of the root LICENSE
+│   │   └── references/
+│   │       ├── in-your-own-words-zh.md  # byte-identical to the skill below
+│   │       ├── reframe-zh.md
+│   │       └── sharpen-zh.md
 │   ├── in-your-own-words/SKILL.md      # English source
 │   ├── in-your-own-words-zh/SKILL.md   # Chinese adaptation
 │   ├── reframe/SKILL.md
 │   ├── reframe-zh/SKILL.md
 │   ├── sharpen/SKILL.md
 │   └── sharpen-zh/SKILL.md
-└── tools/verify.sh
+├── tools/verify.sh
+└── scripts/verify.sh
 ```
+
+`skills/requirement-polish-zh/SKILL.md` reads `references/` relatively from its own directory, so that folder on its own is a complete, installable skill.
 
 ## Install
 
-Copy the four skill directories of one language together into the skills folder of the tool you use; the directory name is the folder that holds `SKILL.md`. The workflow skill alone will not work, because it depends on the other three.
+When installing by hand from this repository, copy the four skill directories of one language together into the skills folder of the tool you use; the directory name is the folder that holds `SKILL.md`. The workflow skill alone will not work, because it depends on the other three.
+
+Installing from ColaSkill needs only the single entry `requirement-polish`: the package ships the three `references/` files, so every file `SKILL.md` points at is already inside it.
 
 ### Claude Code
 
@@ -182,11 +212,15 @@ Skill directories ending in `-zh` use distinct skill names (`requirement-polish-
 ## Verification
 
 ```
-bash tools/verify.sh
-bash tools/verify.sh --remote
+bash scripts/verify.sh
+bash scripts/verify.sh --remote
 ```
 
+`scripts/verify.sh` just forwards its arguments verbatim to `tools/verify.sh`, so the two entries are equivalent; when a proxy is needed use `bash scripts/verify.sh --proxy <proxy-url> --log <file>`.
+
 Both modes require an installed and authenticated `gh` (GitHub CLI). Upstream and remote files are fetched with `gh api` and no local cache is used; without `gh` the script exits immediately with an explicit error.
+
+If reaching GitHub needs a local proxy, use `bash scripts/verify.sh --proxy <proxy-url>`; the address only ever appears on the command line, never in the script or the repository.
 
 ## Source and license
 

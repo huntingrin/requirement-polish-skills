@@ -2,11 +2,13 @@
 #
 # tools/verify.sh - acceptance gate for this repository.
 #
-# Usage: bash tools/verify.sh [--log FILE] [--remote]
+# Usage: bash tools/verify.sh [--log FILE] [--remote] [--proxy URL]
 #
 #   --log FILE  write the entire run to FILE (relative paths resolve against
 #               the repo root); without it, output goes to stdout as before.
 #   --remote    local checks + post-push remote checks.
+#   --proxy URL  export https_proxy/http_proxy for this run only (not stored,
+#               not printed).
 #
 # `gh` must be installed and authenticated for both modes; the script exits 1
 # immediately with "FAIL gh is required" otherwise.
@@ -43,9 +45,25 @@ REPO_ROOT=$(pwd)
 
 REMOTE_MODE=0
 LOG_FILE=""
+PROXY_URL=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --remote) REMOTE_MODE=1 ;;
+    --proxy)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        printf 'FAIL --proxy requires a URL\n' >&2
+        exit 2
+      fi
+      PROXY_URL=$2
+      shift
+      ;;
+    --proxy=*)
+      PROXY_URL=${1#--proxy=}
+      if [ -z "$PROXY_URL" ]; then
+        printf 'FAIL --proxy requires a URL\n' >&2
+        exit 2
+      fi
+      ;;
     --log)
       if [ $# -lt 2 ] || [ -z "$2" ]; then
         printf 'FAIL --log requires a file argument\n' >&2
@@ -61,11 +79,19 @@ while [ $# -gt 0 ]; do
         exit 2
       fi
       ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
     *) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
   esac
   shift
 done
+
+# Optional HTTP proxy for this run only, taken from the command line so it is
+# never read from the repository and never written to it. The value is only
+# exported to child processes; it is never printed.
+if [ -n "$PROXY_URL" ]; then
+  export https_proxy="$PROXY_URL" http_proxy="$PROXY_URL" \
+         HTTPS_PROXY="$PROXY_URL" HTTP_PROXY="$PROXY_URL"
+fi
 
 # Verification requires gh for upstream/remote fetches. Check before creating a
 # temp dir or writing a log so a missing gh fails immediately and clearly.
@@ -519,6 +545,90 @@ else
   printf '%s\n' "$_scan_hits" | sed -e 's/^/      /'
 fi
 
+# ---------------------------------------------------------------- check 10
+# The ColaSkill bundle. skills/requirement-polish-zh/ is the folder that gets
+# packed and uploaded, so it has to be self-contained: SKILL.md, LICENSE, and
+# a references/ copy of the three Chinese sub-skills that SKILL.md points at.
+# Each reference is byte-identical to its standalone skill, so every file has
+# exactly one source in this repository.
+_ZH_BUNDLE="skills/requirement-polish-zh"
+
+for _bf in "${_ZH_BUNDLE}/SKILL.md" "${_ZH_BUNDLE}/LICENSE"; do
+  if [ -f "$_bf" ]; then
+    _pass "bundle file ${_bf} exists"
+  else
+    _fail "bundle file ${_bf} is missing"
+  fi
+done
+
+if [ -f "${_ZH_BUNDLE}/SKILL.md" ]; then
+  _brefs=$(grep -oE 'references/[A-Za-z0-9._-]+\.md' "${_ZH_BUNDLE}/SKILL.md" | sort -u)
+  _bref_count=$(printf '%s\n' "$_brefs" | awk 'NF' | wc -l | tr -d ' ')
+  _bmissing=""
+  for _br in $_brefs; do
+    if [ ! -f "${_ZH_BUNDLE}/${_br}" ]; then
+      _bmissing="${_bmissing} ${_br}"
+    fi
+  done
+  if [ "$_bref_count" -eq 0 ]; then
+    _fail "${_ZH_BUNDLE}/SKILL.md references no references/*.md files"
+  elif [ -n "$_bmissing" ]; then
+    _fail "${_ZH_BUNDLE}/SKILL.md points at files missing from the bundle:${_bmissing}"
+  else
+    _pass "${_ZH_BUNDLE}/SKILL.md references ${_bref_count} packaged files, all present"
+  fi
+else
+  _fail "cannot extract references from ${_ZH_BUNDLE}/SKILL.md (file missing)"
+fi
+
+for _bs in in-your-own-words-zh reframe-zh sharpen-zh; do
+  _bpack="${_ZH_BUNDLE}/references/${_bs}.md"
+  _bsrc="skills/${_bs}/SKILL.md"
+  if [ ! -f "$_bpack" ]; then
+    _fail "bundle reference ${_bpack} is missing (copy of ${_bsrc})"
+    continue
+  fi
+  if [ ! -f "$_bsrc" ]; then
+    _fail "standalone source ${_bsrc} is missing"
+    continue
+  fi
+  _bh_pack=$(_sha "$_bpack")
+  _bh_src=$(_sha "$_bsrc")
+  if [ -n "$_bh_pack" ] && [ "$_bh_pack" = "$_bh_src" ]; then
+    _pass "${_bpack} sha256 matches ${_bsrc} (${_bh_pack})"
+  else
+    _fail "${_bpack} sha256 mismatch (bundle=${_bh_pack:-none} source=${_bh_src:-none})"
+  fi
+done
+
+if [ -f "${_ZH_BUNDLE}/LICENSE" ] && [ -f "LICENSE" ]; then
+  _bh_lic_bundle=$(_sha "${_ZH_BUNDLE}/LICENSE")
+  _bh_lic_root=$(_sha "LICENSE")
+  if [ -n "$_bh_lic_bundle" ] && [ "$_bh_lic_bundle" = "$_bh_lic_root" ]; then
+    _pass "${_ZH_BUNDLE}/LICENSE sha256 matches LICENSE (${_bh_lic_bundle})"
+  else
+    _fail "${_ZH_BUNDLE}/LICENSE sha256 mismatch (bundle=${_bh_lic_bundle:-none} root=${_bh_lic_root:-none})"
+  fi
+else
+  _fail "cannot compare ${_ZH_BUNDLE}/LICENSE with LICENSE (one is missing)"
+fi
+
+if [ -f "README.md" ]; then
+  _bnote_missing=""
+  for _bnote in "ColaSkill" "这一条就够"; do
+    if ! grep -qF "$_bnote" "README.md"; then
+      _bnote_missing="${_bnote_missing} ${_bnote}"
+    fi
+  done
+  if [ -z "$_bnote_missing" ]; then
+    _pass "README.md states that the single ColaSkill entry installs everything"
+  else
+    _fail "README.md is missing the single-install wording:${_bnote_missing}"
+  fi
+else
+  _fail "cannot check the single-install wording: README.md is missing"
+fi
+
 # ---------------------------------------------------------------- check 6
 # Every https:// link in README.md must answer 200.
 if [ -f "README.md" ]; then
@@ -583,11 +693,15 @@ if [ "$REMOTE_MODE" -eq 1 ]; then
       fi
     done
 
-    # Files with no upstream counterpart (README, new workflow skills) must be
-    # byte-identical to their local copies.
+    # Files with no upstream counterpart (README, the workflow skills, and the
+    # ColaSkill bundle contents) must be byte-identical to their local copies.
     for _rel in "README.md" \
                 "skills/requirement-polish/SKILL.md" \
-                "skills/requirement-polish-zh/SKILL.md"; do
+                "skills/requirement-polish-zh/SKILL.md" \
+                "skills/requirement-polish-zh/LICENSE" \
+                "skills/requirement-polish-zh/references/in-your-own-words-zh.md" \
+                "skills/requirement-polish-zh/references/reframe-zh.md" \
+                "skills/requirement-polish-zh/references/sharpen-zh.md"; do
       _remote_file="${TMP_RUN}/localref_$(printf '%s' "$_rel" | tr '/' '_')"
       if [ ! -f "$_rel" ]; then
         _fail "local ${_rel} missing for remote comparison"
