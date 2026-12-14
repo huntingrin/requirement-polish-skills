@@ -2,15 +2,25 @@
 #
 # tools/verify.sh - acceptance gate for this repository.
 #
-# Usage: bash tools/verify.sh            # local checks only
-#        bash tools/verify.sh --remote   # local checks + post-push remote checks
+# Usage: bash tools/verify.sh [--log FILE] [--remote]
+#
+#   --log FILE  write the entire run to FILE (relative paths resolve against
+#               the repo root); without it, output goes to stdout as before.
+#   --remote    local checks + post-push remote checks.
+#
+# `gh` must be installed and authenticated for both modes; the script exits 1
+# immediately with "FAIL gh is required" otherwise.
+#
+# Each run gets its own temp dir, so concurrent runs never share scratch files
+# and their logs never interleave as long as each run passes its own --log.
 #
 # Bash 3.2 compatible. Uses only macOS built-ins plus curl, shasum, awk, sed,
-# grep, and (when available) gh. No jq, no installs.
+# grep, and gh. No jq, no installs.
 #
-# Upstream files at the pinned SHA are fetched fresh: raw.githubusercontent.com
-# URLs first try `gh api --cache 0` (fast, authenticated, explicitly no local
-# cache), then fall back to the curl retry loop. No cached copies are used.
+# Verification requires an authenticated `gh`: upstream and remote raw files are
+# fetched with `gh api --cache 0` (no curl fallback - the fallback was unverified
+# and stalled without gh, so it was removed). curl is used only to check README
+# link HTTP status codes. No cached copies of the deliverables are used.
 #
 # Secret-scan exclusion policy (check 5): the scan covers every file in the repo
 # except (a) .git/ - VCS internals, (b) .audit/ - local audit trail, not a
@@ -32,63 +42,101 @@ cd "${SCRIPT_DIR}/.." || exit 1
 REPO_ROOT=$(pwd)
 
 REMOTE_MODE=0
-for arg in "$@"; do
-  case "$arg" in
+LOG_FILE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --remote) REMOTE_MODE=1 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
-    *) printf 'unknown option: %s\n' "$arg"; exit 2 ;;
+    --log)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        printf 'FAIL --log requires a file argument\n' >&2
+        exit 2
+      fi
+      LOG_FILE=$2
+      shift
+      ;;
+    --log=*)
+      LOG_FILE=${1#--log=}
+      if [ -z "$LOG_FILE" ]; then
+        printf 'FAIL --log requires a file argument\n' >&2
+        exit 2
+      fi
+      ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    *) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
   esac
+  shift
 done
+
+# Verification requires gh for upstream/remote fetches. Check before creating a
+# temp dir or writing a log so a missing gh fails immediately and clearly.
+if ! command -v gh >/dev/null 2>&1; then
+  printf 'FAIL gh is required\n' >&2
+  exit 1
+fi
 
 FAILS=0
 _pass() { printf 'PASS %s\n' "$1"; }
 _fail() { printf 'FAIL %s\n' "$1"; FAILS=$((FAILS + 1)); }
 
-TMP_RUN=$(mktemp -d 2>/dev/null) || { printf 'FAIL cannot create temp dir\n'; exit 1; }
+TMP_RUN=$(mktemp -d "${TMPDIR:-/tmp}/requirement-polish-verify.XXXXXX") \
+  || { printf 'FAIL cannot create temp dir\n' >&2; exit 1; }
 _cleanup() { rm -rf "$TMP_RUN"; }
 trap _cleanup EXIT HUP INT TERM
 
-# Retry loop kept in shell rather than via curl's --retry flags so the script
-# also works with older curl builds; a transient network error must not become
-# a false FAIL, and a persistent one must still FAIL.
-_TRY_MAX=4
-
-_fetch() { # url dest
-  # raw.githubusercontent.com first: gh api --cache 0 bypasses the slow raw CDN
-  # path and never reads gh's local HTTP cache. Falls through to curl on failure.
-  case "$1" in
-    https://raw.githubusercontent.com/*)
-      _raw_rest=${1#https://raw.githubusercontent.com/}
-      _raw_owner=${_raw_rest%%/*}
-      _raw_rest=${_raw_rest#*/}
-      _raw_repo=${_raw_rest%%/*}
-      _raw_rest=${_raw_rest#*/}
-      _raw_ref=${_raw_rest%%/*}
-      _raw_path=${_raw_rest#*/}
-      if command -v gh >/dev/null 2>&1; then
-        if gh api "repos/${_raw_owner}/${_raw_repo}/contents/${_raw_path}?ref=${_raw_ref}" \
-             --cache 0 -H "Accept: application/vnd.github.raw" > "$2" 2>/dev/null; then
-          if [ -s "$2" ]; then return 0; fi
-        fi
-      fi
-      ;;
+# Optional caller-specified log. Relative FILE resolves against the repo root;
+# the parent directory is created only when missing. All output from here on
+# (including child command output) goes to exactly that file.
+if [ -n "$LOG_FILE" ]; then
+  case "$LOG_FILE" in
+    /*) ;;
+    *) LOG_FILE="${REPO_ROOT}/${LOG_FILE}" ;;
   esac
-  _attempt=1
-  while [ "$_attempt" -le "$_TRY_MAX" ]; do
-    if curl -fsSL --connect-timeout 15 --max-time 40 -A "$UA" "$1" -o "$2" 2>/dev/null; then
-      return 0
-    fi
-    _attempt=$((_attempt + 1))
-    if [ "$_attempt" -le "$_TRY_MAX" ]; then sleep 1; fi
-  done
+  _log_dir=$(dirname "$LOG_FILE")
+  if [ ! -d "$_log_dir" ]; then
+    mkdir -p "$_log_dir" 2>/dev/null \
+      || { printf 'FAIL cannot create log directory %s\n' "$_log_dir" >&2; exit 1; }
+  fi
+  if ! ( : >> "$LOG_FILE" ) 2>/dev/null; then
+    printf 'FAIL cannot write log file %s\n' "$LOG_FILE" >&2
+    exit 1
+  fi
+  exec > "$LOG_FILE" 2>&1
+fi
+
+printf 'run: pid=%s temp=%s\n' "$$" "$TMP_RUN"
+
+# ---------------------------------------------------------------- fetching
+# Raw files are fetched only through gh api --cache 0: authenticated, explicitly
+# no local HTTP cache, and a single code path. A gh failure is a real FAIL.
+_fetch() { # url dest
+  case "$1" in
+    https://raw.githubusercontent.com/*) ;;
+    *) return 1 ;;
+  esac
+  _raw_rest=${1#https://raw.githubusercontent.com/}
+  _raw_owner=${_raw_rest%%/*}
+  _raw_rest=${_raw_rest#*/}
+  _raw_repo=${_raw_rest%%/*}
+  _raw_rest=${_raw_rest#*/}
+  _raw_ref=${_raw_rest%%/*}
+  _raw_path=${_raw_rest#*/}
+  if gh api "repos/${_raw_owner}/${_raw_repo}/contents/${_raw_path}?ref=${_raw_ref}" \
+       --cache 0 -H "Accept: application/vnd.github.raw" > "$2" 2>/dev/null; then
+    if [ -s "$2" ]; then return 0; fi
+  fi
   return 1
 }
+
+# Retry loop for README link checks only, kept in shell rather than via curl's
+# --retry flags so it also works with older curl builds; a transient network
+# error must not become a false FAIL, and a persistent one must still FAIL.
+_TRY_MAX=4
 
 _http_code() { # url -> prints the last observed HTTP status code
   _attempt=1
   _code_seen="000"
   while [ "$_attempt" -le "$_TRY_MAX" ]; do
-    _code_seen=$(curl -L -s -o /dev/null -w '%{http_code}' --connect-timeout 15 --max-time 40 -A "$UA" "$1" 2>/dev/null)
+    _code_seen=$(curl -L -s -o /dev/null -w '%{http_code}' --connect-timeout 15 --max-time 30 -A "$UA" "$1" 2>/dev/null)
     _code_seen=${_code_seen:-000}
     if [ "$_code_seen" = "200" ]; then
       printf '%s' "$_code_seen"
@@ -164,7 +212,7 @@ for _s in in-your-own-words reframe sharpen; do
 done
 
 # ---------------------------------------------------------------- checks 2 & 3
-# Frontmatter, names, descriptions; then uniqueness across all six skills.
+# Frontmatter, names, descriptions; then uniqueness across all eight skills.
 : > "$TMP_RUN/names.tsv"
 
 _record_name() { # name file
@@ -173,14 +221,30 @@ _record_name() { # name file
   fi
 }
 
-for _s in in-your-own-words reframe sharpen; do
+for _s in in-your-own-words reframe sharpen requirement-polish; do
   _en="skills/${_s}/SKILL.md"
+  if [ ! -f "$_en" ] && [ "$_s" = "requirement-polish" ]; then
+    _fail "missing ${_en}"
+  fi
   if [ -f "$_en" ]; then
+    if [ "$_s" = "requirement-polish" ]; then
+      if [ "$(sed -n '1p' "$_en")" = "---" ]; then
+        _pass "${_en} starts with YAML frontmatter"
+      else
+        _fail "${_en} does not start with YAML frontmatter delimiter"
+      fi
+    fi
     _en_name=$(_fm_value "$_en" name)
     if [ "$_en_name" = "$_s" ]; then
       _pass "frontmatter name is '${_s}' in ${_en}"
     else
       _fail "frontmatter name in ${_en} is '${_en_name}', expected '${_s}'"
+    fi
+    _en_desc=$(_fm_value "$_en" description)
+    if [ -n "$_en_desc" ]; then
+      _pass "${_en} has a non-empty description"
+    else
+      _fail "${_en} has an empty description"
     fi
     _record_name "$_en_name" "$_en"
   fi
@@ -215,10 +279,10 @@ for _s in in-your-own-words reframe sharpen; do
 done
 
 _name_total=$(cut -f1 "$TMP_RUN/names.tsv" | sort -u | wc -l | tr -d ' ')
-if [ "$_name_total" = "6" ]; then
-  _pass "all six skill names are distinct (${_name_total} unique)"
+if [ "$_name_total" = "8" ]; then
+  _pass "all eight skill names are distinct (${_name_total} unique)"
 else
-  _fail "expected 6 distinct skill names, found ${_name_total}"
+  _fail "expected 8 distinct skill names, found ${_name_total}"
 fi
 _dupes=$(cut -f1 "$TMP_RUN/names.tsv" | sort | uniq -d | tr '\n' ' ')
 if [ -n "$(printf '%s' "$_dupes" | tr -d ' ')" ]; then
@@ -262,9 +326,185 @@ else
       _fail "README.md does not mention ${_needle}"
     fi
   done
+
+  if grep -q '^## 从这里开始' "README.md"; then
+    _pass "README.md contains the '## 从这里开始' section"
+  else
+    _fail "README.md is missing the '## 从这里开始' section"
+  fi
+  for _link_path in "requirement-polish/SKILL.md" "requirement-polish-zh/SKILL.md"; do
+    if grep -qF "$_link_path" "README.md"; then
+      _pass "README.md points to ${_link_path}"
+    else
+      _fail "README.md does not point to ${_link_path}"
+    fi
+  done
 fi
 
-# ---------------------------------------------------------------- check 5
+# ---------------------------------------------------------------- check 7
+# Reference integrity for the two new workflow skills. Tokens naming the three
+# adapted skills must carry the language variant that matches the file:
+# English cites the bare names only, Chinese cites only the -zh names. The
+# requirement-polish names themselves are outside this check.
+_check_skill_refs() { # file en|zh
+  _rf=$1
+  _rmode=$2
+  if [ ! -f "$_rf" ]; then
+    _fail "reference check: missing ${_rf}"
+    return
+  fi
+  _rtokens=$(grep -oE '(in-your-own-words|reframe|sharpen)(-[a-z]+)?' "$_rf" | sort -u)
+  _rbad=""
+  for _rt in $_rtokens; do
+    case "${_rmode}:${_rt}" in
+      en:in-your-own-words|en:reframe|en:sharpen) ;;
+      zh:in-your-own-words-zh|zh:reframe-zh|zh:sharpen-zh) ;;
+      *) _rbad="${_rbad} ${_rt}" ;;
+    esac
+  done
+  if [ -n "$_rbad" ]; then
+    _fail "${_rf} references unexpected skill names:${_rbad}"
+  else
+    _pass "${_rf} only references allowed skill names"
+  fi
+  if [ "$_rmode" = "en" ]; then
+    _rwants="in-your-own-words reframe sharpen"
+  else
+    _rwants="in-your-own-words-zh reframe-zh sharpen-zh"
+  fi
+  for _rw in $_rwants; do
+    if printf '%s\n' "$_rtokens" | grep -qx "$_rw"; then
+      _pass "${_rf} references ${_rw}"
+    else
+      _fail "${_rf} does not reference ${_rw}"
+    fi
+  done
+}
+
+_check_skill_refs "skills/requirement-polish/SKILL.md" "en"
+_check_skill_refs "skills/requirement-polish-zh/SKILL.md" "zh"
+
+# ---------------------------------------------------------------- check 8
+# Fixed template content in the two new workflow skills: provenance, license,
+# the eleven required headings and the pre-delivery checklist.
+_check_template() { # file headings checklist phrase
+  _tf=$1
+  _theads=$2
+  _tcheck=$3
+  _tphrase=$4
+  if [ ! -f "$_tf" ]; then
+    _fail "template check: missing ${_tf}"
+    return
+  fi
+  if grep -qF 'https://github.com/cursor/plugins/tree/main/pstack' "$_tf"; then
+    _pass "${_tf} cites the upstream pstack tree URL"
+  else
+    _fail "${_tf} does not cite https://github.com/cursor/plugins/tree/main/pstack"
+  fi
+  if grep -qF 'MIT' "$_tf"; then
+    _pass "${_tf} mentions the MIT license"
+  else
+    _fail "${_tf} does not mention MIT"
+  fi
+  if grep -qF "$_tphrase" "$_tf"; then
+    _pass "${_tf} contains '${_tphrase}'"
+  else
+    printf 'INFO %s does not contain the optional phrase %s\n' "$_tf" "$_tphrase"
+  fi
+  _tmissing=""
+  while IFS= read -r _th; do
+    [ -n "$_th" ] || continue
+    if ! grep -qxF "$_th" "$_tf"; then
+      _tmissing="${_tmissing}${_th}; "
+    fi
+  done <<EOF
+$_theads
+EOF
+  if [ -z "$_tmissing" ]; then
+    _pass "${_tf} contains all 11 required template headings"
+  else
+    _fail "${_tf} missing template headings: ${_tmissing}"
+  fi
+  if grep -qxF "$_tcheck" "$_tf"; then
+    _pass "${_tf} contains the checklist heading '${_tcheck}'"
+  else
+    _fail "${_tf} is missing the checklist heading '${_tcheck}'"
+  fi
+}
+
+_EN_HEADINGS='## Task
+## Why
+## Background and known facts
+## Professional approach
+## Start from these source materials
+## Methods and tools
+## Choices to settle with a small experiment
+## Actions that must stop and ask me
+## Scope and no-go zones
+## How to prove it is right
+## How to report back'
+
+_ZH_HEADINGS='## 任务
+## 为什么做
+## 背景与已知事实
+## 专业做法
+## 请从这些原始材料开始
+## 方法与工具
+## 先做小实验再决定的选择
+## 执行中必须停下来问我的动作
+## 范围与禁区
+## 怎么证明做对了
+## 汇报方式'
+
+_check_template "skills/requirement-polish/SKILL.md" "$_EN_HEADINGS" \
+  "## Pre-delivery checklist" "Fixed output template"
+_check_template "skills/requirement-polish-zh/SKILL.md" "$_ZH_HEADINGS" \
+  "## 交付前核对表" "固定输出模板"
+
+# ---------------------------------------------------------------- check 9
+# Personal-data scan over skills/. Only matching file paths are printed; the
+# identity values themselves are never echoed. Attribution names (poteto,
+# Lauren Tan) are provenance, not personal data, and are not scanned.
+_PD_PATH_RE='(/Users/|/home/[^/[:space:]]+/|C:\\Users\\)'
+_pd_path_hits=$(grep -RIlE "$_PD_PATH_RE" skills 2>/dev/null)
+if [ -z "$_pd_path_hits" ]; then
+  _pass "skills/ contains no absolute home paths"
+else
+  _fail "skills/ contains absolute home paths:"
+  printf '%s\n' "$_pd_path_hits" | sed -e 's/^/      /'
+fi
+
+: > "$TMP_RUN/pd_terms"
+_pd_git_name=$(git config --get user.name 2>/dev/null || true)
+_pd_git_email=$(git config --get user.email 2>/dev/null || true)
+_pd_home_base=$(basename "$HOME" 2>/dev/null || true)
+_pd_gh_login=$(gh api user --jq .login 2>/dev/null || true)
+for _pd_term in "$_pd_git_name" "$_pd_git_email" "$_pd_home_base" "$_pd_gh_login"; do
+  if [ -n "$_pd_term" ]; then
+    printf '%s\n' "$_pd_term" >> "$TMP_RUN/pd_terms"
+  fi
+done
+if [ -s "$TMP_RUN/pd_terms" ]; then
+  _pd_ident_hits=$(grep -RIlF -f "$TMP_RUN/pd_terms" skills 2>/dev/null)
+else
+  _pd_ident_hits=""
+fi
+if [ -z "$_pd_ident_hits" ]; then
+  _pass "skills/ contains no git identity, home directory name, or gh login"
+else
+  _fail "skills/ contains local identity data:"
+  printf '%s\n' "$_pd_ident_hits" | sed -e 's/^/      /'
+fi
+
+_PD_EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+_pd_email_hits=$(grep -RIlE "$_PD_EMAIL_RE" skills 2>/dev/null)
+if [ -z "$_pd_email_hits" ]; then
+  _pass "skills/ contains no email-like strings"
+else
+  _fail "skills/ contains email-like strings:"
+  printf '%s\n' "$_pd_email_hits" | sed -e 's/^/      /'
+fi
+
 # Secret scan. Exclusions per the policy at the top of this file.
 _SCAN_RE='(^|[^A-Za-z0-9_-])(ghp_|github_pat_|sk-)|(^|[^A-Za-z0-9_-])(token|key|password)([^A-Za-z0-9_-]|$)|BEGIN [A-Z ]*PRIVATE KEY'
 _scan_hits=$(find . -type f \
@@ -340,6 +580,29 @@ if [ "$REMOTE_MODE" -eq 1 ]; then
         _pass "remote ${_rel} sha256 matches upstream @${PINNED_SHA} (${_pushed_hash})"
       else
         _fail "remote ${_rel} sha256 mismatch (pushed=${_pushed_hash:-none} upstream=${_upstream_hash:-none})"
+      fi
+    done
+
+    # Files with no upstream counterpart (README, new workflow skills) must be
+    # byte-identical to their local copies.
+    for _rel in "README.md" \
+                "skills/requirement-polish/SKILL.md" \
+                "skills/requirement-polish-zh/SKILL.md"; do
+      _remote_file="${TMP_RUN}/localref_$(printf '%s' "$_rel" | tr '/' '_')"
+      if [ ! -f "$_rel" ]; then
+        _fail "local ${_rel} missing for remote comparison"
+        continue
+      fi
+      if ! _fetch "${RAW_REMOTE}/${_rel}" "$_remote_file"; then
+        _fail "remote ${_rel} could not be downloaded from ${RAW_REMOTE}"
+        continue
+      fi
+      _local_hash=$(_sha "$_rel")
+      _remote_hash=$(_sha "$_remote_file")
+      if [ -n "$_local_hash" ] && [ "$_local_hash" = "$_remote_hash" ]; then
+        _pass "remote ${_rel} sha256 matches local (${_local_hash})"
+      else
+        _fail "remote ${_rel} sha256 mismatch (local=${_local_hash:-none} remote=${_remote_hash:-none})"
       fi
     done
   fi
